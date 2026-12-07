@@ -3,40 +3,125 @@ package com.hiep.aieraser
 import ai.onnxruntime.*
 import android.graphics.*
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
-import java.nio.FloatBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
-enum class Model(val url: String) {
-    MIGAN("https://huggingface.co/andraniksargsyan/migan/resolve/406830d0fa60666da0071c342ad2fbc8f30c5c64/migan_pipeline_v2.onnx"),
-    // Trang model: huggingface.co/qualcomm/AOT-GAN (file nằm trên S3 của Qualcomm)
-    AOTGAN("https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/aotgan/releases/v0.68.0/aotgan-onnx-float.zip")
+/** MIGAN: pipeline uint8, mask 0 = xoá. GENERIC: 2 input (ảnh, mask), tự nhận dạng dtype/layout/khoảng giá trị. */
+enum class Kind { MIGAN, GENERIC }
+
+data class ModelSpec(
+    val id: String,
+    val label: String,
+    val note: String,
+    val url: String,
+    val kind: Kind = Kind.GENERIC,
+    val sha256: String? = null,
+    val zip: Boolean = false,
+    val disableQdq: Boolean = false,
+)
+
+object Models {
+    val builtIn = listOf(
+        ModelSpec(
+            id = "LAMA_FP32", label = "LaMa fp32 · 208 MB",
+            note = "Chất lượng cao, vật thể lớn / nền phức tạp (Apache-2.0)",
+            url = "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+        ),
+        ModelSpec(
+            id = "LAMA_INT8", label = "LaMa int8 nhẹ · 37 MB",
+            note = "Bản LaMa lượng tử hoá, tải nhanh, ít RAM (Apache-2.0)",
+            url = "https://huggingface.co/othytenk/lama-int4-int8/resolve/main/lama_int4_int8_r4.onnx",
+            sha256 = "4e3b78a253eb4abf21896811c928ffa91214b916e5d6ced24cecdd7999b4aaa1",
+            disableQdq = true,
+        ),
+        ModelSpec(
+            id = "LAMA_DILATED", label = "LaMa-Dilated · 174 MB",
+            note = "Qualcomm AI Hub, biến thể LaMa tích chập giãn (Apache-2.0)",
+            url = "https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/lama_dilated/releases/v0.63.0/lama_dilated-onnx-float.zip",
+            zip = true,
+        ),
+        ModelSpec(
+            id = "MIGAN", label = "MI-GAN 512 · cảnh vật",
+            note = "Nhỏ, nhanh, hợp ảnh phong cảnh (MIT)",
+            url = "https://huggingface.co/andraniksargsyan/migan/resolve/406830d0fa60666da0071c342ad2fbc8f30c5c64/migan_pipeline_v2.onnx",
+            kind = Kind.MIGAN,
+            sha256 = "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+        ),
+        // Trang model: huggingface.co/qualcomm/AOT-GAN (file nằm trên S3 của Qualcomm)
+        ModelSpec(
+            id = "AOTGAN", label = "AOT-GAN · khuôn mặt",
+            note = "Checkpoint CelebA-HQ, hợp ảnh chân dung (dữ liệu phi thương mại)",
+            url = "https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/aotgan/releases/v0.68.0/aotgan-onnx-float.zip",
+            zip = true,
+        ),
+    )
+
+    const val CUSTOM_LABEL = "Tuỳ chỉnh (nhập URL .onnx / .zip)"
+
+    fun custom(url: String) = ModelSpec(
+        id = "custom", label = CUSTOM_LABEL,
+        note = "Model LaMa-style: input image (0–1) + mask (1 = xoá). Tự nhận dạng kích thước.",
+        url = url, zip = url.substringBefore('?').endsWith(".zip", ignoreCase = true),
+    )
 }
 
-private const val MIGAN_SHA = "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b"
 private const val S = 512
 
 class Inpainter(private val root: File) {
     private val env = OrtEnvironment.getEnvironment()
     private var session: OrtSession? = null
-    private var current: Model? = null
+    private var current: ModelSpec? = null
+    private var io: Io? = null
 
-    private fun fetch(m: Model, log: (String) -> Unit): File {
-        val dir = File(root, m.name)
+    private class Io(
+        val imgName: String, val maskName: String,
+        val nhwc: Boolean, val n: Int, val u8: Boolean,
+    )
+
+    private fun download(m: ModelSpec, out: File, log: (String) -> Unit) {
+        check(m.url.startsWith("https://")) { "Chỉ hỗ trợ URL https" }
+        val c = URL(m.url).openConnection() as HttpURLConnection
+        c.connectTimeout = 20_000; c.readTimeout = 60_000; c.instanceFollowRedirects = true
+        check(c.responseCode in 200..299) { "Tải model lỗi HTTP ${c.responseCode}" }
+        val total = c.contentLengthLong
+        val md = m.sha256?.let { MessageDigest.getInstance("SHA-256") }
+        c.inputStream.use { ins ->
+            out.outputStream().use { os ->
+                val buf = ByteArray(1 shl 16)
+                var got = 0L; var lastPct = -2
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    os.write(buf, 0, n); md?.update(buf, 0, n); got += n
+                    val pct = if (total > 0) (got * 100 / total).toInt() else -1
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        log("Đang tải ${m.label}… " + if (pct >= 0) "$pct%" else "${got shr 20} MB")
+                    }
+                }
+            }
+        }
+        if (md != null) {
+            val sha = md.digest().joinToString("") { "%02x".format(it) }
+            check(sha == m.sha256) { "Sai SHA-256, file tải về bị lỗi" }
+        }
+    }
+
+    private fun fetch(m: ModelSpec, log: (String) -> Unit): File {
+        val dir = File(root, m.id)
         val done = File(dir, ".ok")
-        if (!done.exists()) {
+        val urlFile = File(dir, ".url")
+        // Model tuỳ chỉnh: đổi URL thì tải lại
+        val valid = done.exists() && (m.id != "custom" || (urlFile.exists() && urlFile.readText() == m.url))
+        if (!valid) {
             dir.deleteRecursively(); dir.mkdirs()
-            log("Đang tải model ${m.name}…")
-            val tmp = File(dir, "download")
-            URL(m.url).openStream().use { i -> tmp.outputStream().use { i.copyTo(it) } }
-            if (m == Model.MIGAN) {
-                val sha = MessageDigest.getInstance("SHA-256").digest(tmp.readBytes())
-                    .joinToString("") { "%02x".format(it) }
-                check(sha == MIGAN_SHA) { "Sai SHA-256" }
-                check(tmp.renameTo(File(dir, "model.onnx")))
-            } else {
+            val tmp = File(dir, "download.part")
+            download(m, tmp, log)
+            if (m.zip) {
                 ZipInputStream(tmp.inputStream()).use { z ->
                     generateSequence { z.nextEntry }.filter { !it.isDirectory }.forEach { e ->
                         // Bỏ đường dẫn con: chống zip-slip, giữ .onnx cạnh file .data
@@ -44,20 +129,46 @@ class Inpainter(private val root: File) {
                     }
                 }
                 tmp.delete()
+            } else {
+                check(tmp.renameTo(File(dir, "model.onnx")))
             }
+            if (m.id == "custom") urlFile.writeText(m.url)
             done.createNewFile()
         }
-        return dir.listFiles()!!.first { it.name.endsWith(".onnx") }
+        return dir.listFiles()!!.firstOrNull { it.name.endsWith(".onnx") }
+            ?: error("Không thấy file .onnx trong model")
+    }
+
+    private fun probe(s: OrtSession): Io {
+        val names = s.inputNames.toList()
+        check(names.size >= 2) { "Model cần 2 input (ảnh, mask)" }
+        val maskName = names.firstOrNull { it.contains("mask", true) } ?: names.last()
+        val imgName = names.first { it != maskName }
+        val ti = s.inputInfo[imgName]!!.info as TensorInfo
+        val sh = ti.shape
+        val nhwc = sh.size == 4 && sh[3] == 3L && sh[1] != 3L
+        val d = if (sh.size == 4) (if (nhwc) sh[1] else sh[2]) else 0L
+        check(ti.type == OnnxJavaType.FLOAT || ti.type == OnnxJavaType.UINT8) { "Kiểu dữ liệu input không hỗ trợ: ${ti.type}" }
+        return Io(imgName, maskName, nhwc, if (d > 0) d.toInt() else S, ti.type == OnnxJavaType.UINT8)
     }
 
     /** mask: cùng kích thước ảnh, pixel có alpha > 0 là vùng cần xoá */
-    fun run(m: Model, src: Bitmap, mask: Bitmap, log: (String) -> Unit): Bitmap {
+    fun run(m: ModelSpec, src: Bitmap, mask: Bitmap, log: (String) -> Unit): Bitmap {
         if (current != m) {
-            session?.close(); session = null; current = null
-            session = env.createSession(fetch(m, log).absolutePath, OrtSession.SessionOptions())
+            session?.close(); session = null; current = null; io = null
+            val file = fetch(m, log)
+            log("Đang nạp model…")
+            val s = OrtSession.SessionOptions().use { o ->
+                o.setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 6))
+                if (m.disableQdq) o.addConfigEntry("session.disable_quant_qdq", "1")
+                env.createSession(file.absolutePath, o)
+            }
+            session = s
+            io = if (m.kind == Kind.GENERIC) probe(s) else null
             current = m
         }
         log("AI đang xử lý…")
+        val n = io?.n ?: S
         val w = src.width; val h = src.height
         val all = IntArray(w * h).also { mask.getPixels(it, 0, w, 0, 0, w, h) }
         val box = Rect(w, h, 0, 0)
@@ -68,18 +179,18 @@ class Inpainter(private val root: File) {
         }
         check(!box.isEmpty) { "Hãy tô lên vật thể trước" }
 
-        // Cắt vùng vuông quanh mask để giữ độ nét
+        // Cắt vùng quanh mask để giữ độ nét
         val side = maxOf(box.width(), box.height()) * 2
-        val cw = minOf(maxOf(side, S), w); val ch = minOf(maxOf(side, S), h)
+        val cw = minOf(maxOf(side, n), w); val ch = minOf(maxOf(side, n), h)
         val l = (box.centerX() - cw / 2).coerceIn(0, w - cw)
         val t = (box.centerY() - ch / 2).coerceIn(0, h - ch)
-        val img = Bitmap.createScaledBitmap(Bitmap.createBitmap(src, l, t, cw, ch), S, S, true)
-        val msk = Bitmap.createScaledBitmap(Bitmap.createBitmap(mask, l, t, cw, ch), S, S, true)
-        val px = IntArray(S * S).also { img.getPixels(it, 0, S, 0, 0, S, S) }
-        val mp = IntArray(S * S).also { msk.getPixels(it, 0, S, 0, 0, S, S) }
-        val out = if (m == Model.MIGAN) migan(px, mp) else aot(px, mp)
+        val img = Bitmap.createScaledBitmap(Bitmap.createBitmap(src, l, t, cw, ch), n, n, true)
+        val msk = Bitmap.createScaledBitmap(Bitmap.createBitmap(mask, l, t, cw, ch), n, n, true)
+        val px = IntArray(n * n).also { img.getPixels(it, 0, n, 0, 0, n, n) }
+        val mp = IntArray(n * n).also { msk.getPixels(it, 0, n, 0, 0, n, n) }
+        val out = if (m.kind == Kind.MIGAN) migan(px, mp) else generic(io!!, px, mp)
 
-        val filled = Bitmap.createScaledBitmap(Bitmap.createBitmap(out, S, S, Bitmap.Config.ARGB_8888), cw, ch, true)
+        val filled = Bitmap.createScaledBitmap(Bitmap.createBitmap(out, n, n, Bitmap.Config.ARGB_8888), cw, ch, true)
         val fp = IntArray(cw * ch).also { filled.getPixels(it, 0, cw, 0, 0, cw, ch) }
         val res = IntArray(w * h).also { src.getPixels(it, 0, w, 0, 0, w, h) }
         for (y in 0 until ch) for (x in 0 until cw) {
@@ -89,10 +200,14 @@ class Inpainter(private val root: File) {
         return Bitmap.createBitmap(res, w, h, Bitmap.Config.ARGB_8888).copy(Bitmap.Config.ARGB_8888, true)
     }
 
+    private fun chan(p: Int, c: Int) = (p shr (16 - 8 * c)) and 255
+
+    private fun floatBuf(n: Int) = ByteBuffer.allocateDirect(4 * n).order(ByteOrder.nativeOrder()).asFloatBuffer()
+
     // uint8; mask 0 = xoá, 255 = giữ
     private fun migan(px: IntArray, mp: IntArray): IntArray {
         val a = ByteBuffer.allocateDirect(3 * S * S)
-        for (c in 0..2) for (p in px) a.put((p shr (16 - 8 * c)).toByte())
+        for (c in 0..2) for (p in px) a.put(chan(p, c).toByte())
         a.rewind()
         val b = ByteBuffer.allocateDirect(S * S)
         for (p in mp) b.put(if (p ushr 24 > 0) 0.toByte() else 255.toByte())
@@ -110,18 +225,53 @@ class Inpainter(private val root: File) {
         }
     }
 
-    // float 0..1; mask 1 = xoá
-    private fun aot(px: IntArray, mp: IntArray): IntArray {
-        val a = FloatArray(3 * S * S) { n -> ((px[n % (S * S)] shr (16 - 8 * (n / (S * S)))) and 255) / 255f }
-        val b = FloatArray(S * S) { if (mp[it] ushr 24 > 0) 1f else 0f }
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(a), longArrayOf(1, 3, 512, 512)).use { i ->
-            OnnxTensor.createTensor(env, FloatBuffer.wrap(b), longArrayOf(1, 1, 512, 512)).use { k ->
-                val inputs = session!!.inputNames.associateWith { if (it.contains("mask")) k else i }
-                session!!.run(inputs).use { r ->
-                    val o = (r[0] as OnnxTensor).floatBuffer
-                    return IntArray(S * S) { n ->
-                        fun v(c: Int) = (o.get(c * S * S + n) * 255).toInt().coerceIn(0, 255)
-                        Color.rgb(v(0), v(1), v(2))
+    // LaMa / LaMa-Dilated / AOT-GAN / model tuỳ chỉnh: mask 1 (hoặc 255) = xoá.
+    // Ảnh float 0..1 (hoặc uint8); output tự nhận dạng 0..1 hay 0..255, NCHW hay NHWC.
+    private fun generic(io: Io, px: IntArray, mp: IntArray): IntArray {
+        val n = io.n; val nn = n * n; val ln = n.toLong()
+        val imgShape = if (io.nhwc) longArrayOf(1, ln, ln, 3) else longArrayOf(1, 3, ln, ln)
+        val mskShape = if (io.nhwc) longArrayOf(1, ln, ln, 1) else longArrayOf(1, 1, ln, ln)
+        fun pix(k: Int) = if (io.nhwc) chan(px[k / 3], k % 3) else chan(px[k % nn], k / nn)
+        fun hole(i: Int) = mp[i] ushr 24 > 0
+
+        val a: OnnxTensor; val b: OnnxTensor
+        if (io.u8) {
+            val ab = ByteBuffer.allocateDirect(3 * nn)
+            for (k in 0 until 3 * nn) ab.put(pix(k).toByte())
+            ab.rewind()
+            val bb = ByteBuffer.allocateDirect(nn)
+            for (i in 0 until nn) bb.put(if (hole(i)) 255.toByte() else 0.toByte())
+            bb.rewind()
+            a = OnnxTensor.createTensor(env, ab, imgShape, OnnxJavaType.UINT8)
+            b = OnnxTensor.createTensor(env, bb, mskShape, OnnxJavaType.UINT8)
+        } else {
+            val af = floatBuf(3 * nn)
+            for (k in 0 until 3 * nn) af.put(pix(k) / 255f)
+            af.rewind()
+            val bf = floatBuf(nn)
+            for (i in 0 until nn) bf.put(if (hole(i)) 1f else 0f)
+            bf.rewind()
+            a = OnnxTensor.createTensor(env, af, imgShape)
+            b = OnnxTensor.createTensor(env, bf, mskShape)
+        }
+        a.use { i ->
+            b.use { k ->
+                session!!.run(mapOf(io.imgName to i, io.maskName to k)).use { r ->
+                    val t = r[0] as OnnxTensor
+                    val ti = t.info as TensorInfo
+                    check(ti.numElements == 3L * nn) { "Output model có kích thước lạ: ${ti.shape.toList()}" }
+                    val sh = ti.shape
+                    val onhwc = sh.size == 4 && sh[3] == 3L && sh[1] != 3L
+                    val v = FloatArray(3 * nn)
+                    when (ti.type) {
+                        OnnxJavaType.FLOAT -> { val fb = t.floatBuffer; for (q in v.indices) v[q] = fb.get(q) }
+                        OnnxJavaType.UINT8 -> { val bb = t.byteBuffer; for (q in v.indices) v[q] = (bb.get(q).toInt() and 255).toFloat() }
+                        else -> error("Kiểu output không hỗ trợ: ${ti.type}")
+                    }
+                    val scale = if (ti.type == OnnxJavaType.FLOAT && v.max() <= 2f) 255f else 1f
+                    return IntArray(nn) { p ->
+                        fun c(ch: Int) = (v[if (onhwc) p * 3 + ch else ch * nn + p] * scale + 0.5f).toInt().coerceIn(0, 255)
+                        Color.rgb(c(0), c(1), c(2))
                     }
                 }
             }
