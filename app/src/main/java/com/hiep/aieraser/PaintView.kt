@@ -22,6 +22,25 @@ class PaintView @JvmOverloads constructor(c: Context, a: AttributeSet? = null) :
     var panMode = false
     var onZoomChanged: ((Float) -> Unit)? = null
 
+    var onTap: ((Float, Float) -> Unit)? = null
+    var tapMode = false
+    private val history = ArrayDeque<Pair<Bitmap, Bitmap>>()
+
+    private fun snapshot() {
+        val i = image ?: return
+        val m = mask ?: return
+        history.addLast(i to m.copy(Bitmap.Config.ARGB_8888, true))
+        if (history.size > 8) history.removeFirst()
+    }
+
+    fun undo(): Boolean {
+        val (i, m) = history.removeLastOrNull() ?: return false
+        image = i; mask = m; maskCanvas = Canvas(m); invalidate()
+        return true
+    }
+
+    fun addMask(m: Bitmap) { snapshot(); maskCanvas?.drawBitmap(m, 0f, 0f, null); invalidate() }
+
     private val dens = resources.displayMetrics.density
     private val base = Matrix()
     private val user = Matrix()
@@ -76,12 +95,15 @@ class PaintView @JvmOverloads constructor(c: Context, a: AttributeSet? = null) :
 
     /** Đặt ảnh mới (xoá mask). resetView = false giữ nguyên zoom/vị trí, dùng cho kết quả sau khi xoá. */
     fun set(b: Bitmap, resetView: Boolean = true) {
+        if (resetView) history.clear() else snapshot()
         image = b
-        clearMask()
+        newMask()
         if (resetView) fit()
     }
 
-    fun clearMask() {
+    fun clearMask() { snapshot(); newMask() }
+
+    private fun newMask() {
         image?.let {
             val m = Bitmap.createBitmap(it.width, it.height, Bitmap.Config.ARGB_8888)
             mask = m; maskCanvas = Canvas(m)
@@ -161,7 +183,9 @@ class PaintView @JvmOverloads constructor(c: Context, a: AttributeSet? = null) :
         refresh()
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (!panMode && !tapMode) snapshot()
                 if (panMode) { panning = true; last = PointF(e.x, e.y) }
+                else if (tapMode) { last = PointF(e.x, e.y) }
                 else { painting = true; pendingDot = true; hover = PointF(e.x, e.y); last = PointF(e.x, e.y) }
             }
             MotionEvent.ACTION_MOVE -> {
@@ -177,6 +201,12 @@ class PaintView @JvmOverloads constructor(c: Context, a: AttributeSet? = null) :
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (pendingDot && painting && e.actionMasked == MotionEvent.ACTION_UP) stroke(e.x, e.y, null)
+                if (tapMode && !panMode && e.actionMasked == MotionEvent.ACTION_UP &&
+                    kotlin.math.hypot(e.x - last.x, e.y - last.y) < 12 * dens) {
+                    val p = floatArrayOf(e.x, e.y).also { inv.mapPoints(it) }
+                    val i = image!!
+                    if (p[0] >= 0 && p[1] >= 0 && p[0] < i.width && p[1] < i.height) onTap?.invoke(p[0], p[1])
+                }
                 painting = false; pendingDot = false; panning = false; hover = null
             }
         }

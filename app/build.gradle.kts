@@ -6,8 +6,8 @@ android {
         applicationId = "com.hiep.aieraser"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "3.0"
+        versionCode = 5
+        versionName = "5.0"
         ndk { abiFilters += "arm64-v8a" }
     }
     // Chữ ký cố định: mọi bản build (debug/release, máy nào, CI nào) đều ký bằng cùng 1 key

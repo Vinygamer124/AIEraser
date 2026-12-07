@@ -2,6 +2,8 @@ package com.hiep.aieraser
 
 import android.content.ContentValues
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.widget.ImageView
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Bundle
@@ -41,6 +43,71 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) load(uri)
     }
 
+    private val sam by lazy { Sam(engine) }
+    private var contestants = listOf<ModelSpec>()
+
+    private val maskPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val img = paint.image
+        if (uri != null && img != null) work {
+            val src = decode(uri)
+            val w = img.width; val h = img.height
+            val px = IntArray(w * h)
+            Bitmap.createScaledBitmap(src, w, h, false).getPixels(px, 0, w, 0, 0, w, h)
+            for (i in px.indices) px[i] = if (Color.alpha(px[i]) > 127 && Color.green(px[i]) > 127) Color.RED else 0
+            val m = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+            runOnUiThread { paint.addMask(m); status.text = "Đã nạp mask (trắng = xoá)" }
+        }
+    }
+
+    private val battlePicker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        battle(uris.take(3))
+    }
+
+    private fun work(f: () -> Unit) {
+        busy(true)
+        thread {
+            try { f() } catch (e: Throwable) {
+                runOnUiThread { status.text = "Lỗi: ${e.message ?: e.javaClass.simpleName}" }
+            }
+            runOnUiThread { busy(false) }
+        }
+    }
+
+    private fun chooseBattle() {
+        if (paint.image == null) { status.text = "Hãy chọn ảnh và tạo mask trước"; return }
+        val all = Models.builtIn
+        val on = BooleanArray(all.size) { all[it] in contestants }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Chọn model (tải nếu chưa có)")
+            .setMultiChoiceItems(all.map { it.label }.toTypedArray(), on) { _, i, c -> on[i] = c }
+            .setPositiveButton("Chỉ ảnh này") { _, _ -> contestants = all.filterIndexed { i, _ -> on[i] }; battle(emptyList()) }
+            .setNeutralButton("Thêm ảnh (≤3)") { _, _ -> contestants = all.filterIndexed { i, _ -> on[i] }; battlePicker.launch(arrayOf("image/*")) }
+            .setNegativeButton("Huỷ", null)
+            .show()
+    }
+
+    private fun battle(extra: List<Uri>) {
+        val img = paint.image ?: return
+        val mask = paint.mask ?: return
+        if (contestants.size < 2) { status.text = "Chọn ít nhất 2 model"; return }
+        work {
+            val sheet = Battle.run(engine, contestants, listOf(img) + extra.map { decode(it) }, mask) { t -> runOnUiThread { status.text = t } }
+            runOnUiThread {
+                val view = ImageView(this).apply { setImageBitmap(sheet); adjustViewBounds = true }
+                MaterialAlertDialogBuilder(this).setTitle("Kết quả Battle").setView(view)
+                    .setPositiveButton("Lưu PNG") { _, _ -> save(sheet) }.setNegativeButton("Đóng", null).show()
+                status.text = "Xong"
+            }
+        }
+    }
+
+    private fun decode(uri: Uri): Bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, info, _ ->
+        d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        d.isMutableRequired = true
+        val scale = minOf(1f, 2048f / maxOf(info.size.width, info.size.height))
+        d.setTargetSize((info.size.width * scale).toInt(), (info.size.height * scale).toInt())
+    }
+
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
         setContentView(R.layout.activity_main)
@@ -72,7 +139,13 @@ class MainActivity : AppCompatActivity() {
         paint.brushDp = slider.value
         slider.addOnChangeListener { _, v, _ -> paint.brushDp = v; paint.flashBrush() }
         modes.check(R.id.btnDraw)
-        modes.addOnButtonCheckedListener { _, id, checked -> if (checked) paint.panMode = id == R.id.btnMove }
+        modes.addOnButtonCheckedListener { _, id, checked -> if (checked) { paint.panMode = id == R.id.btnMove; paint.tapMode = id == R.id.btnSam } }
+        paint.onTap = { x, y ->
+            paint.image?.let { img -> work {
+                val m = sam.select(img, x, y) { t -> runOnUiThread { status.text = t } }
+                runOnUiThread { paint.addMask(m); status.text = "Đã chọn. Chạm thêm hoặc bấm Xoá" }
+            } }
+        }
         paint.onZoomChanged = { z -> zoomChip.text = "${(z * 100).toInt()}%" }
         zoomChip.setOnClickListener { paint.fit() }
         findViewById<Button>(R.id.btnFit).setOnClickListener { paint.fit() }
@@ -84,7 +157,10 @@ class MainActivity : AppCompatActivity() {
         bind(R.id.btnPick) { picker.launch(arrayOf("image/*")) }
         bind(R.id.btnClear) { paint.clearMask() }
         bind(R.id.btnErase) { erase() }
-        bind(R.id.btnSave) { save() }
+        bind(R.id.btnSave) { paint.image?.let { save(it) } }
+        bind(R.id.btnUndo) { if (!paint.undo()) status.text = "Không còn gì để hoàn tác" }
+        bind(R.id.btnMask) { if (paint.image != null) maskPicker.launch(arrayOf("image/*")) else status.text = "Hãy chọn ảnh trước" }
+        bind(R.id.btnBattle) { chooseBattle() }
         buttons.add(findViewById(R.id.btnFit))
     }
 
@@ -123,7 +199,7 @@ class MainActivity : AppCompatActivity() {
         val img = paint.image ?: run { status.text = "Hãy chọn ảnh trước"; return }
         val mask = paint.mask ?: return
         val m = spec()
-        if (m.url.isBlank()) { status.text = "Chưa nhập URL model tuỳ chỉnh"; return }
+        if (m.url.isBlank() && m.kind != Kind.DIFFUSE) { status.text = "Chưa nhập URL model tuỳ chỉnh"; return }
         busy(true)
         thread {
             try {
@@ -148,20 +224,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun load(uri: Uri) {
         try {
-            paint.set(ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, info, _ ->
-                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                d.isMutableRequired = true
-                val scale = minOf(1f, 2048f / maxOf(info.size.width, info.size.height))
-                d.setTargetSize((info.size.width * scale).toInt(), (info.size.height * scale).toInt())
-            })
+            paint.set(decode(uri))
             status.text = "Tô lên vật thể rồi bấm Xoá. Chụm 2 ngón để zoom."
         } catch (e: Exception) {
             status.text = "Không mở được ảnh"
         }
     }
 
-    private fun save() {
-        val b = paint.image ?: return
+    private fun save(b: Bitmap) {
         val v = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "eraser_${System.currentTimeMillis()}.png")
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")

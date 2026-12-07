@@ -13,7 +13,7 @@ import java.util.zip.ZipInputStream
 
 /** MIGAN: pipeline uint8, mask 0 = xoá. GENERIC: 2 input (ảnh, mask), tự nhận dạng dtype/layout/khoảng giá trị.
  *  FOURCH: 1 input [1,4,H,W] = RGB 0..1 (vùng xoá để 0) + kênh mask 1 = xoá; float32 hoặc float16. */
-enum class Kind { MIGAN, GENERIC, FOURCH }
+enum class Kind { MIGAN, GENERIC, FOURCH, DIFFUSE }
 
 data class ModelSpec(
     val id: String,
@@ -93,6 +93,7 @@ object Models {
             kind = Kind.MIGAN,
             sha256 = "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
         ),
+        ModelSpec("DIFFUSE", "Khuếch tán · không AI", "Không cần tải, chỉ hợp nét nhỏ; làm mốc so sánh", "", Kind.DIFFUSE),
         // Trang model: huggingface.co/qualcomm/AOT-GAN (file nằm trên S3 của Qualcomm)
         ModelSpec(
             id = "AOTGAN", label = "AOT-GAN · khuôn mặt",
@@ -154,7 +155,7 @@ class Inpainter(private val root: File) {
         }
     }
 
-    private fun fetch(m: ModelSpec, log: (String) -> Unit): File {
+    internal fun fetch(m: ModelSpec, log: (String) -> Unit): File {
         val dir = File(root, m.id)
         val done = File(dir, ".ok")
         val urlFile = File(dir, ".url")
@@ -206,7 +207,7 @@ class Inpainter(private val root: File) {
 
     /** mask: cùng kích thước ảnh, pixel có alpha > 0 là vùng cần xoá */
     fun run(m: ModelSpec, src: Bitmap, mask: Bitmap, log: (String) -> Unit): Bitmap {
-        if (current != m) {
+        if (current != m && m.kind != Kind.DIFFUSE) {
             session?.close(); session = null; current = null; io = null
             val file = fetch(m, log)
             log("Đang nạp model…")
@@ -240,7 +241,7 @@ class Inpainter(private val root: File) {
         val msk = Bitmap.createScaledBitmap(Bitmap.createBitmap(mask, l, t, cw, ch), n, n, true)
         val px = IntArray(n * n).also { img.getPixels(it, 0, n, 0, 0, n, n) }
         val mp = IntArray(n * n).also { msk.getPixels(it, 0, n, 0, 0, n, n) }
-        val out = when (m.kind) { Kind.MIGAN -> migan(px, mp); Kind.FOURCH -> fourch(io!!, px, mp); else -> generic(io!!, px, mp) }
+        val out = when (m.kind) { Kind.DIFFUSE -> diffuse(px, mp, n); Kind.MIGAN -> migan(px, mp); Kind.FOURCH -> fourch(io!!, px, mp); else -> generic(io!!, px, mp) }
 
         val filled = Bitmap.createScaledBitmap(Bitmap.createBitmap(out, n, n, Bitmap.Config.ARGB_8888), cw, ch, true)
         val fp = IntArray(cw * ch).also { filled.getPixels(it, 0, cw, 0, 0, cw, ch) }
@@ -250,6 +251,19 @@ class Inpainter(private val root: File) {
             if (all[i] ushr 24 > 0) res[i] = fp[y * cw + x]
         }
         return Bitmap.createBitmap(res, w, h, Bitmap.Config.ARGB_8888).copy(Bitmap.Config.ARGB_8888, true)
+    }
+
+    /** Lan màu từ viền vào lỗ (Gauss-Seidel) */
+    private fun diffuse(px: IntArray, mp: IntArray, n: Int): IntArray {
+        val hole = IntArray(n * n).indices.filter { mp[it] ushr 24 > 0 }.toIntArray()
+        val v = Array(3) { c -> FloatArray(n * n) { if (mp[it] ushr 24 > 0) 128f else chan(px[it], c).toFloat() } }
+        for (k in 0 until 600) for (j in hole.indices) {
+            val i = hole[if (k % 2 == 0) j else hole.size - 1 - j]
+            val x = i % n; val y = i / n
+            for (a in v) a[i] = (a[if (x > 0) i - 1 else i] + a[if (x < n - 1) i + 1 else i] +
+                a[if (y > 0) i - n else i] + a[if (y < n - 1) i + n else i]) / 4f
+        }
+        return IntArray(n * n) { Color.rgb(v[0][it].toInt(), v[1][it].toInt(), v[2][it].toInt()) }
     }
 
     private fun chan(p: Int, c: Int) = (p shr (16 - 8 * c)) and 255
