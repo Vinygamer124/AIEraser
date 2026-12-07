@@ -2,6 +2,7 @@ package com.hiep.aieraser
 
 import ai.onnxruntime.*
 import android.graphics.*
+import android.util.Half
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -10,8 +11,9 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
-/** MIGAN: pipeline uint8, mask 0 = xoá. GENERIC: 2 input (ảnh, mask), tự nhận dạng dtype/layout/khoảng giá trị. */
-enum class Kind { MIGAN, GENERIC }
+/** MIGAN: pipeline uint8, mask 0 = xoá. GENERIC: 2 input (ảnh, mask), tự nhận dạng dtype/layout/khoảng giá trị.
+ *  FOURCH: 1 input [1,4,H,W] = RGB 0..1 (vùng xoá để 0) + kênh mask 1 = xoá; float32 hoặc float16. */
+enum class Kind { MIGAN, GENERIC, FOURCH }
 
 data class ModelSpec(
     val id: String,
@@ -43,6 +45,46 @@ object Models {
             note = "Qualcomm AI Hub, biến thể LaMa tích chập giãn (Apache-2.0)",
             url = "https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/lama_dilated/releases/v0.63.0/lama_dilated-onnx-float.zip",
             zip = true,
+        ),
+        ModelSpec(
+            id = "LAMA_OPENCV", label = "LaMa OpenCV · 93 MB",
+            note = "Bản LaMa của OpenCV Zoo (Apache-2.0), nhẹ hơn fp32; chưa kiểm thử trên thiết bị, tự nhận dạng input/output",
+            url = "https://huggingface.co/opencv/inpainting_lama/resolve/main/inpainting_lama_2025jan.onnx",
+            sha256 = "7df918ac3921d3daf0aae1d219776cf0dc4e4935f035af81841b40adcf74fdf2",
+        ),
+        ModelSpec(
+            id = "HAYAI_NANO", label = "Hayai Nano · 9 MB",
+            note = "Siêu nhẹ (1,8 triệu tham số), rất nhanh; hợp xoá chữ/watermark/nét nhỏ, kém với vật thể lớn (Apache-2.0)",
+            url = "https://huggingface.co/JustANormalTinkerer/hayai-inpaint-nano/resolve/main/hayai_inpaint_nano_512.onnx",
+        ),
+        ModelSpec(
+            id = "LAMA_FP16W", label = "LaMa fp16 nhẹ · 106 MB",
+            note = "LaMa lưu trọng số fp16 (nửa dung lượng), tính toán vẫn fp32, sai khác gần như không thấy (Apache-2.0)",
+            url = "https://huggingface.co/HiggityPiggity/lama-onnx-fp16/resolve/main/lama_fp16w.onnx",
+            sha256 = "e631637d760e3fa708c059ebc304c66a4867f00ad0891cf4fc0849966a42ecab",
+        ),
+        ModelSpec(
+            id = "LAMA_FP16W_AGIT", label = "LaMa fp16 nhẹ 2 · 103 MB",
+            note = "LaMa fp16 trọng số, ghép sẵn mask trong đồ thị, kích thước động (Apache-2.0)",
+            url = "https://huggingface.co/AUXOUT-TEAM/agit-lama-inpainting/resolve/main/lama_fp16w.onnx",
+            sha256 = "3000bc2ada170e1a4dc5b1926c9a7cefc3bf66892069cbf7e2a2736cb3ccf84a",
+        ),
+        ModelSpec(
+            id = "LAMA_FP16_IPSILON", label = "LaMa fp16 nhẹ 3 · 106 MB",
+            note = "LaMa fp16 trọng số của ipsilondev; session nạp hơi lâu (Apache-2.0)",
+            url = "https://huggingface.co/ipsilondev/lama-onnx/resolve/main/lama_fp16.onnx",
+        ),
+        ModelSpec(
+            id = "LAMA512_FP16", label = "LaMa 512 fp16 · 107 MB",
+            note = "Tính toán fp16 thật, input 4 kênh. Thử nghiệm: chưa kiểm thử trên máy (Apache-2.0)",
+            url = "https://huggingface.co/g-ronimo/lama/resolve/main/lama_512_fp16.onnx",
+            kind = Kind.FOURCH,
+        ),
+        ModelSpec(
+            id = "LAMA512_INT8", label = "LaMa 512 int8 · 62 MB",
+            note = "Trọng số int8, nhỏ nhất trong nhóm 512. Thử nghiệm: chất lượng có thể giảm (Apache-2.0)",
+            url = "https://huggingface.co/g-ronimo/lama/resolve/main/lama_512_int8.onnx",
+            kind = Kind.FOURCH,
         ),
         ModelSpec(
             id = "MIGAN", label = "MI-GAN 512 · cảnh vật",
@@ -80,6 +122,7 @@ class Inpainter(private val root: File) {
     private class Io(
         val imgName: String, val maskName: String,
         val nhwc: Boolean, val n: Int, val u8: Boolean,
+        val half: Boolean = false,
     )
 
     private fun download(m: ModelSpec, out: File, log: (String) -> Unit) {
@@ -139,6 +182,15 @@ class Inpainter(private val root: File) {
             ?: error("Không thấy file .onnx trong model")
     }
 
+    private fun probeFour(s: OrtSession): Io {
+        val name = s.inputNames.first()
+        val ti = s.inputInfo[name]!!.info as TensorInfo
+        check(ti.type == OnnxJavaType.FLOAT || ti.type == OnnxJavaType.FLOAT16) { "Kiểu dữ liệu input không hỗ trợ: ${ti.type}" }
+        check(ti.shape.size == 4 && ti.shape[1] == 4L) { "Input không phải [1,4,H,W]: ${ti.shape.toList()}" }
+        val d = ti.shape[2]
+        return Io(name, name, false, if (d > 0) d.toInt() else S, false, ti.type == OnnxJavaType.FLOAT16)
+    }
+
     private fun probe(s: OrtSession): Io {
         val names = s.inputNames.toList()
         check(names.size >= 2) { "Model cần 2 input (ảnh, mask)" }
@@ -164,7 +216,7 @@ class Inpainter(private val root: File) {
                 env.createSession(file.absolutePath, o)
             }
             session = s
-            io = if (m.kind == Kind.GENERIC) probe(s) else null
+            io = when (m.kind) { Kind.GENERIC -> probe(s); Kind.FOURCH -> probeFour(s); else -> null }
             current = m
         }
         log("AI đang xử lý…")
@@ -188,7 +240,7 @@ class Inpainter(private val root: File) {
         val msk = Bitmap.createScaledBitmap(Bitmap.createBitmap(mask, l, t, cw, ch), n, n, true)
         val px = IntArray(n * n).also { img.getPixels(it, 0, n, 0, 0, n, n) }
         val mp = IntArray(n * n).also { msk.getPixels(it, 0, n, 0, 0, n, n) }
-        val out = if (m.kind == Kind.MIGAN) migan(px, mp) else generic(io!!, px, mp)
+        val out = when (m.kind) { Kind.MIGAN -> migan(px, mp); Kind.FOURCH -> fourch(io!!, px, mp); else -> generic(io!!, px, mp) }
 
         val filled = Bitmap.createScaledBitmap(Bitmap.createBitmap(out, n, n, Bitmap.Config.ARGB_8888), cw, ch, true)
         val fp = IntArray(cw * ch).also { filled.getPixels(it, 0, cw, 0, 0, cw, ch) }
@@ -220,6 +272,54 @@ class Inpainter(private val root: File) {
                         fun v(c: Int) = o.get(c * S * S + n).toInt() and 255
                         Color.rgb(v(0), v(1), v(2))
                     }
+                }
+            }
+        }
+    }
+
+    private fun readTensor(t: OnnxTensor, ti: TensorInfo, v: FloatArray) {
+        when (ti.type) {
+            OnnxJavaType.FLOAT -> { val fb = t.floatBuffer; for (q in v.indices) v[q] = fb.get(q) }
+            OnnxJavaType.FLOAT16 -> {
+                val sb = t.byteBuffer.order(ByteOrder.nativeOrder()).asShortBuffer()
+                for (q in v.indices) v[q] = Half.toFloat(sb.get(q))
+            }
+            OnnxJavaType.UINT8 -> { val bb = t.byteBuffer; for (q in v.indices) v[q] = (bb.get(q).toInt() and 255).toFloat() }
+            else -> error("Kiểu output không hỗ trợ: ${ti.type}")
+        }
+    }
+
+    // Input 4 kênh [1,4,H,W]: RGB 0..1 (vùng xoá = 0) + mask (1 = xoá). Output RGB 0..1.
+    private fun fourch(io: Io, px: IntArray, mp: IntArray): IntArray {
+        val n = io.n; val nn = n * n; val ln = n.toLong()
+        val v = FloatArray(4 * nn)
+        for (i in 0 until nn) {
+            val hole = mp[i] ushr 24 > 0
+            for (c in 0..2) v[c * nn + i] = if (hole) 0f else chan(px[i], c) / 255f
+            v[3 * nn + i] = if (hole) 1f else 0f
+        }
+        val shape = longArrayOf(1, 4, ln, ln)
+        val tensor = if (io.half) {
+            val bb = ByteBuffer.allocateDirect(2 * v.size).order(ByteOrder.nativeOrder())
+            for (f in v) bb.putShort(Half.toHalf(f))
+            bb.rewind()
+            OnnxTensor.createTensor(env, bb, shape, OnnxJavaType.FLOAT16)
+        } else {
+            val fb = floatBuf(v.size)
+            fb.put(v); fb.rewind()
+            OnnxTensor.createTensor(env, fb, shape)
+        }
+        tensor.use { i ->
+            session!!.run(mapOf(io.imgName to i)).use { r ->
+                val t = r[0] as OnnxTensor
+                val ti = t.info as TensorInfo
+                check(ti.numElements == 3L * nn) { "Output model có kích thước lạ: ${ti.shape.toList()}" }
+                val o = FloatArray(3 * nn)
+                readTensor(t, ti, o)
+                val scale = if (o.max() <= 2f) 255f else 1f
+                return IntArray(nn) { p ->
+                    fun c(ch: Int) = (o[ch * nn + p] * scale + 0.5f).toInt().coerceIn(0, 255)
+                    Color.rgb(c(0), c(1), c(2))
                 }
             }
         }
@@ -263,12 +363,8 @@ class Inpainter(private val root: File) {
                     val sh = ti.shape
                     val onhwc = sh.size == 4 && sh[3] == 3L && sh[1] != 3L
                     val v = FloatArray(3 * nn)
-                    when (ti.type) {
-                        OnnxJavaType.FLOAT -> { val fb = t.floatBuffer; for (q in v.indices) v[q] = fb.get(q) }
-                        OnnxJavaType.UINT8 -> { val bb = t.byteBuffer; for (q in v.indices) v[q] = (bb.get(q).toInt() and 255).toFloat() }
-                        else -> error("Kiểu output không hỗ trợ: ${ti.type}")
-                    }
-                    val scale = if (ti.type == OnnxJavaType.FLOAT && v.max() <= 2f) 255f else 1f
+                    readTensor(t, ti, v)
+                    val scale = if (ti.type != OnnxJavaType.UINT8 && v.max() <= 2f) 255f else 1f
                     return IntArray(nn) { p ->
                         fun c(ch: Int) = (v[if (onhwc) p * 3 + ch else ch * nn + p] * scale + 0.5f).toInt().coerceIn(0, 255)
                         Color.rgb(c(0), c(1), c(2))

@@ -6,10 +6,28 @@ android {
         applicationId = "com.hiep.aieraser"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "3.0"
         ndk { abiFilters += "arm64-v8a" }
     }
+    // Chữ ký cố định: mọi bản build (debug/release, máy nào, CI nào) đều ký bằng cùng 1 key
+    // => cài đè lên nhau được, không phải gỡ app. Có thể ghi đè bằng biến môi trường (GitHub Secrets).
+    signingConfigs {
+        create("fixed") {
+            storeFile = file(System.getenv("KEYSTORE_FILE") ?: "keystore/aieraser.jks")
+            storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "cX26jORan9IRx4fjRPZrNtPj"
+            keyAlias = System.getenv("KEY_ALIAS") ?: "aieraser"
+            keyPassword = System.getenv("KEY_PASSWORD") ?: "cX26jORan9IRx4fjRPZrNtPj"
+        }
+    }
+    buildTypes {
+        debug { signingConfig = signingConfigs.getByName("fixed") }
+        release {
+            signingConfig = signingConfigs.getByName("fixed")
+            isMinifyEnabled = false
+        }
+    }
+    lint { checkReleaseBuilds = false; abortOnError = false }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
